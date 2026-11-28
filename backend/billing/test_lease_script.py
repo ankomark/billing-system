@@ -248,14 +248,23 @@ class TheScriptItself(TestCase):
     def test_it_carries_the_marker(self):
         self.assertIn(MARKER, LEASE_SCRIPT)
 
-    def test_unbind_matches_the_departing_device_and_its_address(self):
+    def test_unbind_touches_nothing(self):
         """
-        Keying on the address alone would trust RouterOS to fire the script
-        before handing the address on. Matching the MAC as well needs no such
-        assumption and removes exactly the session that would otherwise be
-        left for the next holder to collide with.
+        A phone whose lease lapses unbinds and binds again the same second on
+        the same address. Acting on unbind cut 60 of 103 sessions in 30
+        minutes on skylink3 (2026-11-28), every one of them a phone that had
+        never left. Only a bind may remove anything.
         """
-        self.assertIn("address=$ip mac-address=$mac", LEASE_SCRIPT)
+        self.assertIn(':if ($leaseBound = "1") do=', LEASE_SCRIPT)
+        self.assertNotIn('$leaseBound = "0"', LEASE_SCRIPT)
+        self.assertNotIn("else=", LEASE_SCRIPT)
+        self.assertNotIn("address=$ip mac-address=$mac", LEASE_SCRIPT)
+
+    def test_rebinding_to_the_same_address_removes_nothing(self):
+        """Every removal is limited to addresses OTHER than the one just bound."""
+        for line in LEASE_SCRIPT.splitlines():
+            if " find where " in line:
+                self.assertIn("address!=$ip", line)
 
     def test_bind_matches_the_device_on_a_different_address(self):
         """

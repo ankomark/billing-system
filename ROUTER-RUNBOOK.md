@@ -77,8 +77,12 @@ hotspot answers it.
 
 ```
 /ip hotspot walled-garden add dst-host=api.smartbillsolution.com action=allow
-/ip hotspot walled-garden ip add dst-address=167.233.247.151 action=accept
+/ip hotspot walled-garden ip add dst-address=49.12.231.245 action=accept
 ```
+
+The IP is the API server's own address. If the server ever moves, this rule
+must move with it -- the old one stays on the router silently and stops
+letting the portal through the day the host rule is disabled.
 
 ---
 
@@ -534,7 +538,9 @@ the list to check by hand after a reset or a swap.
 
 | Where | Setting | Value | Why |
 |---|---|---|---|
-| `/ip dhcp-server` (hotspot interface) | `lease-script` | the smartbill script | §3 |
+| `/ip route` | a default route with **no** `check-gateway`, behind any health-checked one (higher distance) | present, enabled | A health-checked route that is the *only* default takes the whole site offline whenever its check fails. On skylink3 the only default was `gateway=9.9.9.9 check-gateway=ping`; pings to 9.9.9.9 are lossy, and it cut every client off for 9–29 s every 1–3 minutes (found 2026-11-28; fixed with a plain Airtel route at distance 2). |
+| `/ip dns` | `cache-size` | `16384` (KiB) | The 2048 default filled on a 450-client site and logged "cache full" ~9 times a minute. |
+| `/ip dhcp-server` (hotspot interface) | `lease-script` | the smartbill script | §3 — bind only; see `LEASE_SCRIPT` for why unbind does nothing |
 | `/ip dhcp-server` | `lease-time` | `15m` | §3 — do not raise |
 | `/ip dhcp-server config` | `store-leases-disk` | `5m` | leases survive reboot |
 | `/ip hotspot walled-garden` | no public-resolver rules | — | §1 |

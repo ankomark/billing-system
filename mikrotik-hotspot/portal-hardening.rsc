@@ -23,9 +23,10 @@
 # skylink3 carried both, for the same destination:
 #
 #   /ip hotspot walled-garden      dst-host=api.smartbillsolution.com
-#   /ip hotspot walled-garden ip   dst-address=167.233.247.151  accept
+#   /ip hotspot walled-garden ip   dst-address=49.12.231.245  accept
 #
-# api.smartbillsolution.com resolves to 167.233.247.151, so the IP rule
+# api.smartbillsolution.com resolves to 49.12.231.245 (the server since
+# 2026-11-23; it was 167.233.247.151 before), so the IP rule
 # already carries every byte the portal needs. The host rule adds nothing
 # except a name an injector can borrow.
 #
@@ -43,7 +44,7 @@ set [find where dst-host="api.smartbillsolution.com"] disabled=yes \
 # The rule that must exist first. If this is missing, do NOT disable the one
 # above -- that takes the portal off the air for everyone.
 /ip hotspot walled-garden ip
-add dst-address=167.233.247.151 action=accept comment="Billing API direct"
+add dst-address=49.12.231.245 action=accept comment="Billing API direct"
 
 
 # 2. THE ROUTER'S OWN SERVICES

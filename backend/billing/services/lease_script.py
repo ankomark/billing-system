@@ -23,11 +23,13 @@ The pool cannot simply be grown, either: widening the bridge subnet to /23 or
 192.168.90.x. Growing it means moving the hotspot to another subnet, which is
 a migration, not a setting.
 
-So: RouterOS runs `lease-script` on every bind and unbind, which is the exact
-moment an address changes hands. Removing the stale hotspot state there is
+So: RouterOS runs `lease-script` on every bind, which is the exact moment a
+device takes a new address. Removing its stale hotspot state there is
 event-driven and immediate, costs no polling, and -- the part keepalive could
 never manage -- touches only devices whose address has actually moved. A phone
-asleep on a valid lease is never disturbed.
+asleep on a valid lease, or one re-binding to the address it already had, is
+never disturbed. (It also used to act on unbind; see LEASE_SCRIPT for why that
+was removed.)
 
 The periodic sweep in services/duplicate_sessions.py stays. This closes the
 gap at source; that catches whatever a missed script run leaves behind, and a
@@ -46,18 +48,24 @@ MARKER = "# smartbill:hotspot-lease-sync"
 # RouterOS supplies $leaseBound ("1" bind, "0" unbind), $leaseActIP and
 # $leaseActMAC. Kept to those three so it runs the same on 7.18 and 7.19.
 #
-# Unbind matches the departing MAC *and* the address it is giving up. Keying on
-# the address alone would be the obvious reading -- the address is going back to
-# the pool, so anything pinned to it is stale -- but it trusts RouterOS to fire
-# the script before handing the address on. Matching the MAC as well needs no
-# such assumption and reaps exactly as much: the session removed is the one that
-# would otherwise be left for the next holder to collide with, which is the
-# recycled-address case prevented rather than swept.
-#
-# Bind removes by MAC where the address DIFFERS: the device has moved and its
-# old authorisation is what strands it. Two sessions on one MAC and two
+# Bind only. Bind removes by MAC where the address DIFFERS: the device has moved
+# and its old authorisation is what strands it. Two sessions on one MAC and two
 # addresses is always stale -- shared-users lets one account serve several
 # devices, never one device several addresses.
+#
+# Unbind used to remove the departing MAC's session on the address it was giving
+# up, so a recycled address could not collide with it. It did far more harm than
+# that. A phone whose lease lapses -- asleep through a renewal, a Wi-Fi blip,
+# roaming between access points -- unbinds and binds again the same second, on
+# the same address, having never left. Watched live on skylink3 on 2026-11-28:
+# 60 of 103 logouts in 30 minutes were this branch, the phones re-taking their
+# own address 1-4 seconds later. Every one of them had its connections cut.
+#
+# The case it guarded is now rare and swept anyway. The premise above -- a pool
+# 90% full, a freed address handed straight on -- is gone: skylink3's pool
+# overflows into 172.20.0.0/22, about 1,240 addresses against ~540 leases, so a
+# released address is seldom reissued before its old session is gone, and
+# services/duplicate_sessions.py frees any that is, every five minutes.
 #
 # A device removed here is not cut off: it re-runs MAC authentication on the
 # host entry its next packet creates, which is the whole point of doing this
@@ -66,16 +74,7 @@ LEASE_SCRIPT = f"""{MARKER}
 :local ip $leaseActIP
 :local mac $leaseActMAC
 :if ([:len $ip] = 0) do={{ :return }}
-:if ($leaseBound = "0") do={{
-  :if ([:len $mac] > 0) do={{
-    :foreach s in=[/ip hotspot active find where address=$ip mac-address=$mac] do={{
-      /ip hotspot active remove $s
-    }}
-    :foreach h in=[/ip hotspot host find where address=$ip mac-address=$mac] do={{
-      /ip hotspot host remove $h
-    }}
-  }}
-}} else={{
+:if ($leaseBound = "1") do={{
   :if ([:len $mac] > 0) do={{
     :foreach s in=[/ip hotspot active find where mac-address=$mac address!=$ip] do={{
       /ip hotspot active remove $s
