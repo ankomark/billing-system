@@ -1088,3 +1088,25 @@ def clear_duplicate_sessions_task(self):
         "[sessions] closed %s duplicate(s), freed %s stranded, left %s busy",
         closed, freed, len(busy))
     return closed + freed
+
+
+@shared_task(bind=True)
+def refresh_device_names_and_trim_task(self):
+    """
+    Remember each bound phone's DHCP name, and give back device places that
+    a bundle holds beyond what its package sells.
+
+    The name is what lets a phone that changes its private WiFi address be
+    recognised as the same phone (services/device_handover). It is read from
+    the router's DHCP leases, which forget it about fifteen minutes after the
+    address goes quiet -- so it has to be stored while it is still there.
+
+    Not autoretried: it runs every fifteen minutes and a router that did not
+    answer this time is asked again next time.
+    """
+    from billing.services.device_handover import refresh_names_and_trim
+
+    named, trimmed = refresh_names_and_trim()
+    logger.info("[handover] stored %s device name(s), trimmed %s extra "
+                "device place(s)", named, trimmed)
+    return {"named": named, "trimmed": trimmed}

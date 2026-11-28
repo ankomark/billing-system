@@ -1549,6 +1549,18 @@ class MpesaTransactionsView(APIView):
 IDLE_SESSION_SECONDS = 10 * 60
 
 
+def _is_private_address(mac_address):
+    """
+    Whether this is a phone's private (randomised) WiFi address.
+
+    Such addresses set the "locally administered" bit, which makes the second
+    hex digit 2, 6, A or E. A phone using one may change it, and when it does
+    it looks like a new device to everything here.
+    """
+    mac = normalize_mac(mac_address) or ""
+    return len(mac) > 1 and mac[1].upper() in "26AE"
+
+
 def _routers_to_ask(customer):
     """
     The routers worth asking about this subscriber's devices.
@@ -1782,7 +1794,7 @@ def _tell_buyer_new_device(customer, subscription, mac_address, now=None):
 
 
 def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
-                       subscription=None):
+                       subscription=None, why_not=None):
     """
     Free the place held by a device that is not actually connected.
 
@@ -1825,8 +1837,16 @@ def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
 
     The oldest binding goes first. Between two idle devices the one last seen
     longest ago is the likelier to be the phone somebody replaced.
+
+    `why_not`, when given a list, gets the reason appended whenever None is
+    returned: "buyer_protected", "router_unreachable" or "devices_online".
     """
     from billing.models import AccessAuditLog
+
+    def refuse(reason):
+        if why_not is not None:
+            why_not.append(reason)
+        return None
 
     if not devices:
         return None
@@ -1839,7 +1859,7 @@ def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
         if protected is not None:
             devices = [d for d in devices if d.pk != protected.pk]
             if not devices:
-                return None
+                return refuse("buyer_protected")
 
     # A place we gave away ourselves, to a device that never asked for it. The
     # router has nothing to say about this — the flag is our own record of how
@@ -1858,7 +1878,7 @@ def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
                     "the device limit stands — a router we cannot read must "
                     "not become a router that grants everything.", customer.pk,
                 )
-                return None
+                return refuse("router_unreachable")
             candidates = ours_to_take_back
         else:
             candidates = [
@@ -1871,7 +1891,7 @@ def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
             if not candidates:
                 candidates = ours_to_take_back
             if not candidates:
-                return None
+                return refuse("devices_online")
 
     victim = sorted(candidates, key=lambda d: (d.last_seen or d.first_seen))[0]
     was_auto_bound = bool(victim.auto_bound)
@@ -1967,6 +1987,68 @@ def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
     logger.info(
         "[hotspot] released %s for customer %s — %s", freed, customer.pk, why)
     return victim
+
+
+def _hand_over_to_same_phone(customer, subscription, devices, mac_address,
+                             *, auto_bound=False):
+    """
+    Move a held place to `mac_address` when it is the same phone under a new
+    private address. Returns the device row now bound to `mac_address`, or
+    None to carry on with the ordinary rules.
+
+    See services/device_handover for how "the same phone" is decided. This is
+    the half that acts on it: the row takes the new address rather than a
+    second row being added, so the bundle still holds as many devices as it
+    sells, and the old address is taken off the router so it cannot log back
+    in on a place it no longer holds.
+    """
+    from billing.models import AccessAuditLog
+    from billing.services.device_handover import find_same_phone
+
+    try:
+        same, name = find_same_phone(
+            devices, mac_address, _routers_to_ask(customer))
+    except Exception:
+        logger.exception(
+            "[handover] could not check %s for customer %s",
+            mac_address, customer.pk)
+        return None
+    if same is None:
+        return None
+
+    old = normalize_mac(same.mac_address)
+    same.mac_address = mac_address
+    same.host_name = (name or same.host_name)[:64]
+    fields = ["mac_address", "host_name", "last_seen"]
+    if same.auto_bound and not auto_bound:
+        # Somebody typed the code on this phone: it is here on purpose now.
+        same.auto_bound = False
+        fields.append("auto_bound")
+    same.save(update_fields=fields)
+
+    if normalize_mac(customer.hotspot_username) == old:
+        customer.hotspot_username = mac_address
+        customer.save(update_fields=["hotspot_username"])
+
+    _kick_device(customer, old)
+
+    try:
+        AccessAuditLog.objects.create(
+            tenant_id=customer.tenant_id,
+            customer=customer,
+            subscription=subscription,
+            action="deactivate",
+            reason=(f"Device {old} handed over to {mac_address}: the same "
+                    f"phone ({name!r}) under a new private WiFi address, the "
+                    f"old address silent"),
+        )
+    except Exception:
+        logger.exception("[handover] could not record %s -> %s", old, mac_address)
+
+    logger.info(
+        "[handover] customer %s: %s -> %s (%r), subscription %s",
+        customer.pk, old, mac_address, name, getattr(subscription, "pk", None))
+    return same
 
 
 def _fold_duplicate_devices(devices):
@@ -2181,12 +2263,13 @@ def _mac_is_online(customer, mac_address):
     return mac_address in {normalize_mac(m) for m in online}
 
 
-def _record_attempt(tenant, code, mac, outcome):
+def _record_attempt(tenant, code, mac, outcome, detail=""):
     """
     Note a refusal, without letting the noting of it become a failure.
 
     A portal that cannot write a diagnostic must still answer the customer, so
-    this never raises.
+    this never raises. `detail` names the rule that refused, where one outcome
+    covers several.
     """
     from billing.models import ConnectionAttempt
 
@@ -2196,6 +2279,7 @@ def _record_attempt(tenant, code, mac, outcome):
             code_tried=(code or "")[:40],
             mac_address=(mac or "")[:50],
             outcome=outcome,
+            detail=(detail or "")[:40],
         )
     except Exception:
         logger.warning("[attempt] could not record a %s for %s", outcome, mac)
@@ -2372,7 +2456,8 @@ class HotspotVoucherValidateView(APIView):
             conflict = _release_device_from_others(customer, mac_address)
             if conflict is not None:
                 _record_attempt(
-                    tenant, code, mac_address, ConnectionAttempt.DEVICE_LIMIT)
+                    tenant, code, mac_address, ConnectionAttempt.DEVICE_LIMIT,
+                    detail="other_account_online")
                 return conflict
 
             # How many devices this package is good for, and which ones are
@@ -2514,7 +2599,20 @@ class HotspotVoucherValidateView(APIView):
                     if released is not None:
                         devices = [d for d in devices if d.pk != released.pk]
 
+                # The same phone, back under a new private address: move its
+                # place rather than count it as a second device. Checked first
+                # because it is the commonest reason a bundle reads as full --
+                # 730 of 792 device-limit refusals on 2026-11-26..28 were from
+                # random addresses -- and because the buyer-phone protection
+                # below would otherwise hold the old address against its own
+                # phone for up to a day.
+                handed_over = None
                 if len(devices) >= allowed:
+                    handed_over = _hand_over_to_same_phone(
+                        customer, subscription, devices, mac_address,
+                        auto_bound=auto_bound)
+
+                if handed_over is None and len(devices) >= allowed:
                     # Full — but full of what?
                     #
                     # The limit exists because one code bought for one phone
@@ -2530,13 +2628,15 @@ class HotspotVoucherValidateView(APIView):
                     # device standing here. A room genuinely sharing a code
                     # has every device online at once, nothing is evictable,
                     # and the refusal below still happens.
+                    why_not = []
                     evicted = _evict_idle_device(
                         customer, devices, deliberate=not auto_bound,
-                        subscription=subscription)
+                        subscription=subscription, why_not=why_not)
                     if evicted is None:
                         _record_attempt(
                             tenant, code, mac_address,
-                            ConnectionAttempt.DEVICE_LIMIT)
+                            ConnectionAttempt.DEVICE_LIMIT,
+                            detail=why_not[0] if why_not else "")
                         if _protected_buyer_device(
                                 customer, subscription, devices) is not None:
                             # Said differently, because the person reading it
@@ -2558,16 +2658,27 @@ class HotspotVoucherValidateView(APIView):
                                 },
                                 status=status.HTTP_409_CONFLICT,
                             )
+                        detail = (
+                            f"This code is in use on {allowed} "
+                            f"device{'s' if allowed > 1 else ''} right "
+                            "now. Disconnect one and try again."
+                            if allowed > 1 else
+                            "This code is connected on another device "
+                            "right now. Disconnect it and try again."
+                        )
+                        if _is_private_address(mac_address):
+                            # Most of these are the customer's own phone
+                            # under a new private address that could not be
+                            # recognised (no name, or the old one still
+                            # busy). Tell them the setting that stops it.
+                            detail += (
+                                " If this is the same phone, open this WiFi "
+                                "network's settings, set 'Privacy' or "
+                                "'MAC address type' to 'Use phone MAC', "
+                                "reconnect and try again.")
                         return Response(
                             {
-                                "detail": (
-                                    f"This code is in use on {allowed} "
-                                    f"device{'s' if allowed > 1 else ''} right "
-                                    "now. Disconnect one and try again."
-                                    if allowed > 1 else
-                                    "This code is connected on another device "
-                                    "right now. Disconnect it and try again."
-                                ),
+                                "detail": detail,
                                 "devices_allowed": allowed,
                                 "devices_used": len(devices),
                             },
@@ -2575,37 +2686,40 @@ class HotspotVoucherValidateView(APIView):
                         )
                     devices = [d for d in devices if d.pk != evicted.pk]
 
-                try:
-                    with transaction.atomic():
-                        CustomerDevice.objects.create(
-                            tenant_id=customer.tenant_id,
-                            customer=customer,
-                            subscription=subscription,
-                            mac_address=mac_address,
-                            auto_bound=auto_bound,
+                if handed_over is None:
+                    try:
+                        with transaction.atomic():
+                            CustomerDevice.objects.create(
+                                tenant_id=customer.tenant_id,
+                                customer=customer,
+                                subscription=subscription,
+                                mac_address=mac_address,
+                                auto_bound=auto_bound,
+                            )
+                        _tell_buyer_new_device(
+                            customer, subscription, mac_address)
+                    except IntegrityError:
+                        # (tenant, mac_address) is unique, and everything that
+                        # could hold it has just been released above. Reaching
+                        # here means something took it between that check and
+                        # this write — two phones sharing a cloned address, or
+                        # a second request from this same customer racing the
+                        # first.
+                        #
+                        # It must not be an IntegrityError escaping the atomic
+                        # block. That is a 500, the portal shows a 500 as "that
+                        # code did not match", and the customer retries the one
+                        # thing that cannot work. Say what happened instead.
+                        logger.warning(
+                            "[hotspot] %s was taken while customer %s was "
+                            "claiming it", mac_address, customer.pk,
                         )
-                    _tell_buyer_new_device(customer, subscription, mac_address)
-                except IntegrityError:
-                    # (tenant, mac_address) is unique, and everything that
-                    # could hold it has just been released above. Reaching
-                    # here means something took it between that check and this
-                    # write — two phones sharing a cloned address, or a second
-                    # request from this same customer racing the first.
-                    #
-                    # It must not be an IntegrityError escaping the atomic
-                    # block. That is a 500, the portal shows a 500 as "that
-                    # code did not match", and the customer retries the one
-                    # thing that cannot work. Say what happened instead.
-                    logger.warning(
-                        "[hotspot] %s was taken while customer %s was claiming it",
-                        mac_address, customer.pk,
-                    )
-                    return Response(
-                        {"detail": "This device is being registered on another "
-                                   "account right now. Wait a moment and try "
-                                   "again."},
-                        status=status.HTTP_409_CONFLICT,
-                    )
+                        return Response(
+                            {"detail": "This device is being registered on "
+                                       "another account right now. Wait a "
+                                       "moment and try again."},
+                            status=status.HTTP_409_CONFLICT,
+                        )
             else:
                 # Somebody has now typed the code on this device. Whatever put
                 # it here originally, it is here on purpose from this point on

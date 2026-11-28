@@ -1703,6 +1703,13 @@ class CustomerDevice(TenantScopedModel):
     # flag clears the moment this device is used deliberately, so a phone
     # somebody is actually on stops being displaceable.
     auto_bound = models.BooleanField(default=False)
+    # The name the phone gives itself in DHCP ("TECNO-SPARK-40", "Galaxy-A07").
+    # A phone keeps it when its private WiFi address rotates, so it is how a
+    # new address can be recognised as the same handset -- see
+    # services/device_handover. Kept here because the router's own record of
+    # it (the DHCP lease) is gone about fifteen minutes after the old address
+    # stops renewing, which is exactly when it is needed.
+    host_name = models.CharField(max_length=64, blank=True, default="")
 
     class Meta:
         constraints = [
@@ -1766,6 +1773,11 @@ class ConnectionAttempt(TenantScopedModel):
     code_tried = models.CharField(max_length=40, blank=True)
     mac_address = models.CharField(max_length=50, blank=True)
     outcome = models.CharField(max_length=20, choices=OUTCOMES)
+    # Which rule refused it, where one outcome covers several. DEVICE_LIMIT
+    # alone could not tell "the buyer's phone is protected" from "every device
+    # is online" from "no router answered", and those need different fixes --
+    # 792 of them in three days on 2026-11-26..28 and no way to say which.
+    detail = models.CharField(max_length=40, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -780,6 +780,16 @@ CELERY_BEAT_SCHEDULE = {
     #
     # Just before the uptime aligner, so the limits it writes are computed from
     # a session table that has already been cleaned up.
+    # Every fifteen minutes, on minutes none of the five-minute router jobs
+    # use. Stores each phone's DHCP name while the lease still has it -- the
+    # evidence that a new private address is the same phone -- and frees
+    # device places held beyond what a package sells (never one with a live
+    # session). See services/device_handover.
+    "refresh-device-names-and-trim": {
+        "task": "billing.tasks.usage_tasks.refresh_device_names_and_trim_task",
+        "schedule": crontab(minute="6-59/15"),
+        "options": {"expires": 600},
+    },
     "clear-duplicate-sessions": {
         "task": "billing.tasks.usage_tasks.clear_duplicate_sessions_task",
         "schedule": crontab(minute="0-59/5"),

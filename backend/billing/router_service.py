@@ -751,12 +751,51 @@ def macs_to_grant(customer, subscription, *, include_blocked=False):
         }
         granted = [m for m in everything
                    if normalize_mac(m) not in outlasting]
+        # Most recently seen first here too. This branch kept the order
+        # hotspot_macs_for happened to return, so _trim_to_package_limit cut a
+        # one-device grant down to whichever address came first -- on
+        # 2026-11-28 customer 2130 paid at 21:20 and the bundle went to the
+        # phone last online at 11:59, not the one online at 18:11. The phone
+        # in the customer's hand is the one most recently seen online.
+        granted.sort(key=lambda m: _last_seen_online(customer, m), reverse=True)
     else:
         granted = [m for m in everything if normalize_mac(m) in wanted]
         rank = {m: i for i, m in enumerate(order)}
         granted.sort(key=lambda m: rank.get(normalize_mac(m), len(rank)))
 
     return _trim_to_package_limit(granted, subscription)
+
+
+def _last_seen_online(customer, mac_address):
+    """
+    When this address was last seen with a live session, for ordering.
+
+    The usage collector's sighting is the real one; a device row's last_seen
+    also moves on any save, so it is only the fallback. Never None, so it
+    sorts.
+    """
+    from datetime import datetime, timezone as dt_timezone
+
+    from .models import CustomerDevice, HotspotUsageState
+
+    mac = normalize_mac(mac_address)
+    floor = datetime.min.replace(tzinfo=dt_timezone.utc)
+    sighting = (
+        HotspotUsageState.objects.all_tenants()
+        .filter(customer_id=customer.pk, mac_address__iexact=mac)
+        .order_by("-last_seen_at")
+        .values_list("last_seen_at", flat=True)
+        .first()
+    )
+    if sighting:
+        return sighting
+    row = (
+        CustomerDevice.objects.all_tenants()
+        .filter(customer_id=customer.pk, mac_address__iexact=mac)
+        .values_list("last_seen", flat=True)
+        .first()
+    )
+    return row or floor
 
 
 def _trim_to_package_limit(macs, subscription):
