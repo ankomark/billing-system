@@ -621,6 +621,15 @@ WG_INTERFACE_NAME = os.getenv("WG_INTERFACE_NAME", "wg-smartbill")
 WG_SPOOL_DIR = os.getenv("WG_SPOOL_DIR", "/var/spool/wg-requests")
 
 CELERY_BEAT_SCHEDULE = {
+    # Every minute. An STK push whose callback never arrives leaves a customer
+    # who may have paid with no voucher and nobody told; this asks Safaricom
+    # how each such push ended and credits the ones that were paid. A minute
+    # matters here -- the customer is standing at the portal waiting.
+    "recover-unanswered-mpesa-pushes": {
+        "task": "billing.tasks.mpesa_tasks.recover_unanswered_pushes_task",
+        "schedule": crontab(minute="*"),
+        "options": {"expires": 55},
+    },
     # The sign-in record keeps 180 days. Every failed attempt -- including an
     # attacker's -- writes a row, so without this the table only grows.
     "prune-login-events": {

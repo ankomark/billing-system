@@ -32,8 +32,8 @@ from .security import (
     poll_token_matches,
 )
 from billing.services.voucher_service import (
-    REFUSED_CAPPED, REFUSED_EXPIRED, describe_refusal, mark_voucher_used,
-    validate_voucher,
+    REFUSED_CAPPED, REFUSED_EXPIRED, describe_refusal, extract_codes,
+    mark_voucher_used, validate_voucher,
 )
 from billing.router_service import allowance_spent, enable_customer_access
 from .mpesa_client import initiate_stk_push
@@ -1076,6 +1076,8 @@ class MpesaSTKCallbackView(APIView):
                     "amount": amount or 0,
                     "phone_number": phone,
                     "account_reference": reference,
+                    "checkout_request_id": checkout_id,
+                    "merchant_request_id": merchant_id,
                     "raw_payload": request.data,
                     "status": "success" if result_code == 0 else "failed",
                 },
@@ -1088,14 +1090,21 @@ class MpesaSTKCallbackView(APIView):
                 amount=amount or 0,
                 phone_number=phone,
                 account_reference=reference,
+                checkout_request_id=checkout_id,
+                merchant_request_id=merchant_id,
                 raw_payload=request.data,
                 status="success" if result_code == 0 else "failed",
             )
 
         if result_code != 0:
+            # Linked to its invoice so the push is known to have been
+            # answered: recover_unanswered_pushes asks Safaricom about any
+            # pending invoice with no result, and a cancelled prompt is a
+            # result.
             tx.error_message = result_desc
             tx.processed = True
-            tx.save(update_fields=["error_message", "processed"])
+            tx.invoice = invoice
+            tx.save(update_fields=["error_message", "processed", "invoice"])
             return Response({"detail": "STK failed"})
 
         # The reference is no longer required here. It is derived from the
@@ -1152,6 +1161,27 @@ class MpesaSTKCallbackView(APIView):
                     tx.processed = True
                     tx.status = "success"
                     tx.error_message = "Invoice already paid — no second payment recorded"
+
+                    # Settled earlier by a status query, which has no receipt
+                    # number to give: that payment carries the
+                    # CheckoutRequestID instead. This is the same money
+                    # arriving late, not a second payment, so the payment
+                    # takes its real receipt -- which is what the customer
+                    # will paste at the portal.
+                    if checkout_id:
+                        queried = (
+                            Payment.objects.all_tenants()
+                            .filter(subscription=locked.subscription,
+                                    method="mpesa", reference=checkout_id)
+                            .first()
+                        )
+                        if queried is not None:
+                            queried.reference = mpesa_receipt
+                            queried.save(update_fields=["reference"])
+                            tx.payment = queried
+                            tx.error_message = (
+                                "Late callback for a payment already credited "
+                                "from a status query — receipt recorded")
                     tx.save()
                     logger.warning(
                         "[mpesa] Receipt %s arrived for invoice %s which is "
@@ -2239,6 +2269,33 @@ class HotspotVoucherValidateView(APIView):
             )
 
         subscription = validate_voucher(code, tenant=tenant)
+        if not subscription:
+            # Money we hold a receipt for that never became a package: paid
+            # from another number, matched to nothing, or paid twice. The
+            # customer is holding the M-Pesa SMS and pasting it here is what
+            # they do anyway, so this is where it is turned into the package
+            # it paid for -- instead of "Invalid", and a call to the operator.
+            from billing.services.mpesa_recovery import (
+                ClaimRefused, claim_unmatched_receipt,
+            )
+            for candidate in extract_codes(code):
+                try:
+                    claimed = claim_unmatched_receipt(candidate, tenant)
+                except ClaimRefused as refused:
+                    _record_attempt(
+                        tenant, code, mac_address, ConnectionAttempt.INVALID)
+                    return Response(
+                        {"detail": str(refused), "unclaimed_payment": True},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                except Exception:
+                    logger.exception(
+                        "[mpesa-claim] could not claim %r", candidate)
+                    claimed = None
+                if claimed is not None:
+                    subscription = validate_voucher(candidate, tenant=tenant)
+                    break
+
         if not subscription:
             # The commonest refusal, and the one an operator most wants to see:
             # a customer holding something that does not work, giving up, and

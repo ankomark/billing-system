@@ -84,3 +84,16 @@ def initiate_stk_push_task(self, invoice_id: int, phone_number: str) -> dict:
         invoice.invoice_number, checkout_id or "none returned",
     )
     return response
+
+
+@shared_task
+def recover_unanswered_pushes_task() -> dict:
+    """
+    Settle STK pushes whose callback never came, by asking Safaricom.
+
+    See billing.services.mpesa_recovery. Not autoretried: it runs every minute
+    and picks up whatever this run missed.
+    """
+    from billing.services.mpesa_recovery import recover_unanswered_pushes
+
+    return recover_unanswered_pushes()

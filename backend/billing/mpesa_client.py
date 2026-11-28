@@ -235,3 +235,58 @@ def initiate_stk_push(
     response.raise_for_status()
 
     return response.json()
+
+
+# =====================================================
+# STK STATUS QUERY
+# =====================================================
+
+# Daraja's answer while the customer is still looking at the prompt. Not a
+# result: the caller asks again later.
+STILL_PROCESSING = "500.001.1001"
+
+
+def query_stk_status(checkout_request_id, tenant=None):
+    """
+    Ask Safaricom how one STK push ended.
+
+    The callback is the normal way to learn this, and it does not always come.
+    When it does not, the invoice sits "pending" with nobody told whether the
+    customer paid. This is the same answer, fetched instead of waited for.
+
+    Returns the parsed body whatever the HTTP status, because Daraja reports
+    "still processing" as a 500 carrying JSON, and that is an answer, not a
+    failure. Raises only when there is no JSON to read.
+
+    The reply carries a ResultCode and ResultDesc. It does NOT carry the
+    receipt number or the amount — only the callback does.
+    """
+    _require_configured(tenant)
+
+    access_token = get_mpesa_access_token(tenant=tenant)
+    password, timestamp = generate_password(tenant=tenant)
+    env = get_setting("MPESA_ENV", "sandbox", tenant=tenant)
+    shortcode = shortcode_config(tenant=tenant)
+
+    url = (
+        "https://api.safaricom.co.ke/mpesa/stkpushquery/v1/query"
+        if env == "production"
+        else "https://sandbox.safaricom.co.ke/mpesa/stkpushquery/v1/query"
+    )
+    payload = {
+        "BusinessShortCode": shortcode["business_shortcode"],
+        "Password": password,
+        "Timestamp": timestamp,
+        "CheckoutRequestID": checkout_request_id,
+    }
+    response = requests.post(
+        url, json=payload,
+        headers={"Authorization": f"Bearer {access_token}",
+                 "Content-Type": "application/json"},
+        timeout=20,
+    )
+    try:
+        return response.json()
+    except ValueError:
+        response.raise_for_status()
+        raise
