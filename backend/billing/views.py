@@ -2428,8 +2428,21 @@ class HotspotVoucherValidateView(APIView):
             # voucher would silently be good for one more phone than it was
             # sold for. 0050 backfills these; this heals anything that slips
             # past, because the cost of missing one is free internet.
+            #
+            # Only when that address actually redeemed *this* package. The row
+            # keeps the first handset a customer ever used, so on every later
+            # purchase it names a phone that never saw the new code -- and this
+            # used to bind it anyway, before the phone presenting the code was
+            # counted. On a one-device package that filled the only place, and
+            # when the router could not confirm the old handset was offline the
+            # buyer was refused their own bundle a second after paying: 13 of
+            # the 114 bundles refused for "device limit" from 2026-11-24 to 27,
+            # six of them never used at all (customer 1121: paid 10:21:21,
+            # AA:66:4D bound 10:22:47, the paying phone refused 10:22:48).
             legacy = normalize_mac(customer.hotspot_username)
-            if legacy and not any(
+            if legacy and legacy != mac_address and _voucher_first_used_here(
+                subscription, legacy
+            ) and not any(
                 normalize_mac(d.mac_address) == legacy for d in devices
             ):
                 try:

@@ -683,9 +683,16 @@ class VoucherValidationTests(TestCase):
         when the device table arrived, and the count reads rows — so without
         the backfill and the healing beside it, this would answer 200 and the
         voucher would be good for one more phone than it was sold for.
+
+        The bound phone is the one that redeemed this code. The row on its own
+        is not enough: it keeps the first handset a customer ever used, and
+        counting that against every later package refused buyers their own
+        bundle a second after paying -- see test_legacy_mac_takes_no_place.
         """
         self.customer.hotspot_username = "AA:BB:CC:DD:EE:FF"
         self.customer.save(update_fields=["hotspot_username"])
+        self.voucher.bound_mac = "AA:BB:CC:DD:EE:FF"
+        self.voucher.save(update_fields=["bound_mac"])
         resp = self.client.post(self.URL, {
             "code": "WIFI-TEST01",
             "mac_address": "11:22:33:44:55:66",
