@@ -1990,7 +1990,7 @@ def _evict_idle_device(customer, devices, *, reclaiming=False, deliberate=False,
 
 
 def _hand_over_to_same_phone(customer, subscription, devices, mac_address,
-                             *, auto_bound=False):
+                             *, auto_bound=False, proofs=None):
     """
     Move a held place to `mac_address` when it is the same phone under a new
     private address. Returns the device row now bound to `mac_address`, or
@@ -2001,20 +2001,32 @@ def _hand_over_to_same_phone(customer, subscription, devices, mac_address,
     second row being added, so the bundle still holds as many devices as it
     sells, and the old address is taken off the router so it cannot log back
     in on a place it no longer holds.
+
+    `proofs` are the device tokens the portal found in this browser's
+    storage ({mac: token}). A genuine token for the address holding a place
+    proves this is that phone outright -- no router, name or silence needed.
+    See device_handover.proven_same_phone.
     """
     from billing.models import AccessAuditLog
-    from billing.services.device_handover import find_same_phone
+    from billing.services.device_handover import (
+        find_same_phone, proven_same_phone,
+    )
 
-    try:
-        same, name = find_same_phone(
-            devices, mac_address, _routers_to_ask(customer))
-    except Exception:
-        logger.exception(
-            "[handover] could not check %s for customer %s",
-            mac_address, customer.pk)
-        return None
+    same = proven_same_phone(devices, mac_address, proofs)
+    name = ""
+    evidence = "proved by the portal token it held for the old address"
     if same is None:
-        return None
+        try:
+            same, name = find_same_phone(
+                devices, mac_address, _routers_to_ask(customer))
+        except Exception:
+            logger.exception(
+                "[handover] could not check %s for customer %s",
+                mac_address, customer.pk)
+            return None
+        if same is None:
+            return None
+        evidence = f"same name {name!r}, the old address silent"
 
     old = normalize_mac(same.mac_address)
     same.mac_address = mac_address
@@ -2024,7 +2036,17 @@ def _hand_over_to_same_phone(customer, subscription, devices, mac_address,
         # Somebody typed the code on this phone: it is here on purpose now.
         same.auto_bound = False
         fields.append("auto_bound")
-    same.save(update_fields=fields)
+    try:
+        with transaction.atomic():
+            same.save(update_fields=fields)
+    except IntegrityError:
+        # The new address is bound to some other account's row. Not ours to
+        # move onto; the ordinary rules decide.
+        logger.warning(
+            "[handover] %s is held by another account -- not handing %s over",
+            mac_address, old)
+        same.mac_address = old
+        return None
 
     if normalize_mac(customer.hotspot_username) == old:
         customer.hotspot_username = mac_address
@@ -2039,8 +2061,7 @@ def _hand_over_to_same_phone(customer, subscription, devices, mac_address,
             subscription=subscription,
             action="deactivate",
             reason=(f"Device {old} handed over to {mac_address}: the same "
-                    f"phone ({name!r}) under a new private WiFi address, the "
-                    f"old address silent"),
+                    f"phone under a new private WiFi address ({evidence})"),
         )
     except Exception:
         logger.exception("[handover] could not record %s -> %s", old, mac_address)
@@ -2306,6 +2327,12 @@ class HotspotVoucherValidateView(APIView):
         # or junk all mean deliberate, which is the stricter reading — a caller
         # cannot gain anything by omitting it or by sending nonsense.
         auto_bound = request.data.get("auto") is True
+
+        # Device tokens this browser kept from earlier redemptions, under
+        # whatever addresses this phone had then. How a phone with no DHCP
+        # name is recognised after its private address changes.
+        from billing.services.device_handover import parse_proofs
+        proofs = parse_proofs(request.data.get("proofs"))
 
         if not code or not mac_address:
             return Response(
@@ -2610,7 +2637,7 @@ class HotspotVoucherValidateView(APIView):
                 if len(devices) >= allowed:
                     handed_over = _hand_over_to_same_phone(
                         customer, subscription, devices, mac_address,
-                        auto_bound=auto_bound)
+                        auto_bound=auto_bound, proofs=proofs)
 
                 if handed_over is None and len(devices) >= allowed:
                     # Full — but full of what?
@@ -6074,6 +6101,16 @@ class HotspotReconnectView(APIView):
 
         customer = _hotspot_customer_for(request, mac, status="active")
 
+        # An address nobody holds, from a browser that proves it held one that
+        # somebody does: the same phone on a new private address (or on the
+        # other network name -- Android keeps one address per name). Move the
+        # place and let it straight back on, rather than send the customer to
+        # type their code and be told it is "connected on another device".
+        handed_over = False
+        if not customer:
+            customer = _reconnect_by_proof(request, mac)
+            handed_over = customer is not None
+
         if not customer:
             return Response(
                 {"status": "denied", "reason": "not_registered"},
@@ -6156,10 +6193,59 @@ class HotspotReconnectView(APIView):
         # /hotspot/status/ with it. Redeeming a code is the only thing on the
         # public surface that demonstrates anything, so it is the only thing
         # that issues one.
-        return Response({
+        body = {
             "status": "allowed",
             "expires_at": subscription.expiry_date,
-        })
+        }
+        if handed_over:
+            # Here, and only here, a token is safe to issue: the caller has
+            # just proved, with a token only this browser holds, that the
+            # place is theirs. The portal keeps it for the next change.
+            body["device_token"] = device_token_for(normalize_mac(mac))
+        return Response(body)
+
+
+def _reconnect_by_proof(request, mac):
+    """
+    Hand a held place to `mac` when the request carries a genuine device token
+    for the address holding it. Returns the customer, or None.
+
+    Only active customers, only unblocked rows, scoped to the operator the
+    portal names. The token is an HMAC nobody can make without the server's
+    secret, so naming a stranger's address here gets nothing: without that
+    address's token there is no proof, and with it the place moves to wherever
+    the token's own holder is standing.
+    """
+    from billing.models import CustomerDevice
+    from billing.services.device_handover import parse_proofs, proven_macs
+
+    mac = normalize_mac(mac)
+    proofs = parse_proofs(request.data.get("proofs"))
+    proven = proven_macs(proofs) - {mac}
+    if not mac or not proven:
+        return None
+    tenant = _public_tenant(request)
+    if tenant is None:
+        return None
+
+    rows = list(
+        CustomerDevice.objects.all_tenants()
+        .filter(tenant_id=tenant.id, mac_address__in=proven, blocked=False,
+                customer__status="active")
+        .select_related("customer", "subscription")
+        .order_by("-last_seen")
+    )
+    for row in rows:
+        customer = row.customer
+        if not customer.subscriptions.filter(
+                status="active", invoice__payment_status="paid").exists():
+            continue
+        with transaction.atomic():
+            same = _hand_over_to_same_phone(
+                customer, row.subscription, [row], mac, proofs=proofs)
+        if same is not None:
+            return customer
+    return None
 
 # =====================================================
 # PUBLIC HOTSPOT PURCHASE FLOW

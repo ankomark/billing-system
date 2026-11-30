@@ -172,6 +172,81 @@ def find_same_phone(devices, mac_address, routers):
 
 
 # =====================================================
+# PROOF FROM THE PHONE'S OWN BROWSER
+# =====================================================
+#
+# A DHCP name is missing exactly where it is needed most. Android sends no
+# host name at all while it is on a private address on many builds -- 54 of
+# the 395 private-address leases on skylink3 on 2026-11-30 had none -- and
+# those phones can never be recognised by name.
+#
+# What they do carry is the portal's device token. Each time a code is
+# redeemed, the portal stores HMAC(address) in the browser's localStorage
+# under that address (config.js, saveDeviceToken). It cannot be computed
+# without the server's secret, and it lives only in the browser that redeemed
+# -- so a browser that presents the token for the address holding a place IS
+# the phone that held it. That is stronger evidence than a name: a code passed
+# to a friend does not carry it, and it does not need the old address to be
+# silent first, which a phone on two networks (one private address per
+# network name) never reliably is.
+#
+# Customer 561, 2026-11-29..30: one Android 13 phone with no host name,
+# switching between 1E:3B:D5:B7:E3:8C and FA:DD:75:9C:17:D0 every few hours,
+# both with live DHCP leases, refused 47 times on its own two-week bundle.
+
+# How many stored tokens a request may present. A phone collects one per
+# address it has redeemed on; more than this is not a phone.
+MAX_PROOFS = 16
+
+_MAC = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
+
+
+def parse_proofs(raw):
+    """
+    The device tokens a portal sent, as {mac: token}, keeping only well-formed
+    entries. Accepts a list of {"mac": ..., "dt": ...} or a {mac: token} map.
+    """
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, list):
+        items = [(p.get("mac"), p.get("dt")) for p in raw if isinstance(p, dict)]
+    else:
+        return {}
+    proofs = {}
+    for mac, token in items[:MAX_PROOFS]:
+        mac = normalize_mac(mac)
+        if (mac and _MAC.match(mac) and isinstance(token, str)
+                and 0 < len(token) <= 128):
+            proofs[mac] = token
+    return proofs
+
+
+def proven_macs(proofs):
+    """The addresses whose token in `proofs` is genuine."""
+    from billing.security import device_token_matches
+
+    return {mac for mac, token in (proofs or {}).items()
+            if device_token_matches(mac, token)}
+
+
+def proven_same_phone(devices, mac_address, proofs):
+    """
+    The device among `devices` whose address this browser has proved it held,
+    or None. Most recently seen first, as in find_same_phone.
+    """
+    mac_address = normalize_mac(mac_address)
+    proven = proven_macs(proofs) - {mac_address}
+    if not proven:
+        return None
+    held = [d for d in devices
+            if not d.blocked and normalize_mac(d.mac_address) in proven]
+    if not held:
+        return None
+    return sorted(held, key=lambda d: d.last_seen or d.first_seen,
+                  reverse=True)[0]
+
+
+# =====================================================
 # THE SWEEP: remember names, and give back places nobody is using
 # =====================================================
 

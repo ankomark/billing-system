@@ -674,7 +674,7 @@
        not retry. So it waits for the account instead -- see awaitProvisioned. */
     api('POST', '/hotspot/validate/',
       { code: code, mac_address: MAC, t: TENANT_TOKEN, r: ROUTER_TOKEN,
-        provision_async: true },
+        provision_async: true, proofs: deviceProofs(MAC) },
       function (data) {
         // Keep the proof. The connected page needs it to be shown the code
         // again, and only a device that has redeemed one gets it.
@@ -773,8 +773,11 @@
     } catch (e) { /* private mode: the $(error) guard still holds */ }
 
     api('POST', '/hotspot/reconnect/',
-      { mac: MAC, t: TENANT_TOKEN, r: ROUTER_TOKEN },
+      { mac: MAC, t: TENANT_TOKEN, r: ROUTER_TOKEN, proofs: deviceProofs(MAC) },
       function (data) {
+        // Handed this phone's place over from an address it used to have:
+        // keep the proof for this one too, for the next time it changes.
+        if (data && data.device_token) { saveDeviceToken(MAC, data.device_token); }
         if (data && data.status === 'allowed') {
           waitDone(t('wait.connected'), logIn);
         }

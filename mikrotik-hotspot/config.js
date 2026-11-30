@@ -315,6 +315,28 @@ function loadDeviceToken(mac) {
   try { return window.localStorage.getItem(deviceTokenKey(mac)) || ''; } catch (e) { return ''; }
 }
 
+/* Every token this browser holds for an address other than `mac`, as
+   [{mac, dt}]. A phone on a private WiFi address gets a different address
+   per network name, and some change it over time; to the server the phone
+   that comes back is a stranger. These prove it is not: only the browser
+   that redeemed on an address holds that address's token, so the server can
+   move the phone's place to its new address instead of refusing it as
+   "connected on another device". */
+function deviceProofs(mac) {
+  var out = [];
+  var self = deviceTokenKey(mac);
+  try {
+    var store = window.localStorage;
+    for (var i = 0; i < store.length && out.length < 16; i++) {
+      var key = store.key(i);
+      if (!key || key.indexOf('portal_dt_') !== 0 || key === self) { continue; }
+      var token = store.getItem(key);
+      if (token) { out.push({ mac: key.slice(10), dt: token }); }
+    }
+  } catch (e) { /* storage refused: no proof, the ordinary rules apply */ }
+  return out;
+}
+
 /** Bytes as something a person reads. */
 function humanBytes(bytes) {
   var n = Number(bytes) || 0;
