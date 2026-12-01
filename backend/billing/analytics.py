@@ -28,6 +28,17 @@ from django.utils import timezone
 
 from .models import Customer, Payment, RouterDevice, Station, Subscription
 
+# A month's takings carried over from the old server as one lump payment
+# (HIST-ADJ-NOV and so on), dated mid-month. It belongs in the monthly and
+# yearly totals, which reports.py keeps, but not in anything drawn day by day:
+# here it would read as one day selling a whole month.
+HISTORY_ADJUSTMENT_PREFIX = "HIST-ADJ-"
+
+
+def _payments():
+    """Real payments only, without the carried-over monthly lumps."""
+    return Payment.objects.exclude(reference__startswith=HISTORY_ADJUSTMENT_PREFIX)
+
 
 def _pct_change(current, previous):
     """
@@ -58,7 +69,7 @@ def performance_pulse(station=None):
     """
     now = timezone.now()
     today = timezone.localtime(now).replace(hour=0, minute=0, second=0, microsecond=0)
-    payments = Payment.objects.all()
+    payments = _payments()
 
     yesterday = today - timedelta(days=1)
     month_start = today.replace(day=1)
@@ -99,7 +110,7 @@ def performance_pulse(station=None):
 
 def revenue_series(start, end, station=None):
     """Daily revenue and transaction count, gap-filled."""
-    qs = Payment.objects.filter(paid_at__gte=start, paid_at__lt=end)
+    qs = _payments().filter(paid_at__gte=start, paid_at__lt=end)
     if station:
         qs = qs.filter(customer__router__station_id=station)
 
@@ -193,7 +204,7 @@ def _without_nested_loops():
 
 def revenue_by_package(start, end, station=None):
     """Which packages actually earn, with the volume behind each figure."""
-    qs = Payment.objects.filter(paid_at__gte=start, paid_at__lt=end)
+    qs = _payments().filter(paid_at__gte=start, paid_at__lt=end)
     if station:
         qs = qs.filter(customer__router__station_id=station)
     with _without_nested_loops():
@@ -242,7 +253,7 @@ def today_by_package(station=None, now=None):
     start = timezone.localtime(now).replace(
         hour=0, minute=0, second=0, microsecond=0)
 
-    qs = Payment.objects.filter(paid_at__gte=start, paid_at__lte=now)
+    qs = _payments().filter(paid_at__gte=start, paid_at__lte=now)
     if station:
         qs = qs.filter(customer__router__station_id=station)
 
@@ -359,7 +370,7 @@ def today_by_package(station=None, now=None):
 
 
 def revenue_by_method(start, end, station=None):
-    qs = Payment.objects.filter(paid_at__gte=start, paid_at__lt=end)
+    qs = _payments().filter(paid_at__gte=start, paid_at__lt=end)
     if station:
         qs = qs.filter(customer__router__station_id=station)
     rows = (
@@ -380,7 +391,7 @@ def peak_hours(start, end, station=None):
     Worth knowing for a hotspot business: it says when to have credit loaded and
     when support is worth staffing, and neither is guessable from a daily total.
     """
-    qs = Payment.objects.filter(paid_at__gte=start, paid_at__lt=end)
+    qs = _payments().filter(paid_at__gte=start, paid_at__lt=end)
     if station:
         qs = qs.filter(customer__router__station_id=station)
     rows = dict(
@@ -438,7 +449,7 @@ def customer_flow(start, end, station=None):
         lapsed = lapsed.filter(customer__router__station_id=station)
 
     joined_value = (
-        Payment.objects.filter(
+        _payments().filter(
             customer__in=joined.values("id"), paid_at__gte=start, paid_at__lt=end)
         .aggregate(t=Sum("amount"))["t"] or Decimal("0")
     )
@@ -464,7 +475,7 @@ def by_station(start, end):
         return []
 
     revenue = dict(
-        Payment.objects.filter(paid_at__gte=start, paid_at__lt=end)
+        _payments().filter(paid_at__gte=start, paid_at__lt=end)
         .filter(customer__router__station__isnull=False)
         .values("customer__router__station")
         .annotate(t=Sum("amount"))

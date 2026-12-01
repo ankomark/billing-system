@@ -299,3 +299,28 @@ class AtTheEdgesOfTheCalendar(TestCase):
         self.pay("150", self.at(2028, 2, 29, 8))
         with self.frozen(self.at(2028, 2, 29, 9)), tenant_context(self.tenant):
             self.assertEqual(yearly_revenue()[0]["change"], 50.0)
+
+
+class CarriedOverMonthlyLumps(TestCase):
+    """A month's takings brought from the old server as one HIST-ADJ-*
+    payment, dated mid-month. It is part of that month's earnings, but drawn
+    day by day it showed as one day selling Sh 264,350 (15 Nov 2026)."""
+
+    # Borrowed, not inherited: subclassing would re-run every test above.
+    setUp = MonthlyEarnings.setUp
+    pay = MonthlyEarnings.pay
+    row = MonthlyEarnings.row
+
+    def test_counts_in_the_month_but_not_on_any_day(self):
+        from billing.analytics import performance_pulse, revenue_series
+        day = self.last_month.replace(day=15)
+        self.pay(self.alice, "264350", local(day, 9))
+        Payment.objects.all_tenants().filter(amount=Decimal("264350")).update(
+            reference="HIST-ADJ-NOV")
+        self.pay(self.bob, "50", local(day, 10))
+        with tenant_context(self.tenant):
+            self.assertEqual(self.row(self.last_month)["revenue"], 264400.0)
+            series = revenue_series(local(day, 0), local(day, 23))
+            self.assertEqual(series[0]["revenue"], 50.0)
+            self.assertEqual(series[0]["transactions"], 1)
+            self.assertLess(performance_pulse()["last_30_days"]["amount"], 1000)
